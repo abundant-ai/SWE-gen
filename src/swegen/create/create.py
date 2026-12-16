@@ -19,7 +19,12 @@ from rich.traceback import install as rich_traceback_install
 from swegen.config import CreateConfig
 from swegen.publish import PublishContext, PublishError, PublishResult, TaskSink, build_task_sink
 from swegen.tools.harbor_runner import parse_harbor_outcome, run_harbor_agent
-from swegen.tools.policy import find_test_network_violations, format_violations
+from swegen.tools.policy import (
+    find_git_history_violations,
+    find_test_network_violations,
+    format_git_leak_violations,
+    format_violations,
+)
 from swegen.tools.validate_utils import ValidationError, run_nop_oracle
 
 from . import MissingIssueError, PRToHarborPipeline, TrivialPRError
@@ -786,6 +791,21 @@ def run_reversal(config: CreateConfig) -> str | None:
 
         # Task ID from generated dir
         task_id = task_dir.name
+
+        git_leak_violations = find_git_history_violations(task_dir)
+        if git_leak_violations:
+            console.print()
+            console.print(
+                Panel(
+                    Text(format_git_leak_violations(task_dir, git_leak_violations), style="red"),
+                    title="[red]Dockerfile .git History Leak[/red]",
+                    border_style="red",
+                )
+            )
+            raise ValidationError(
+                "environment/Dockerfile retains .git after applying bug.patch "
+                "(exposes golden HEAD fix). Remove .git after patching."
+            )
 
         # Offline-tests policy gate: tests/test.sh must not install deps or hit the network
         # (deps belong in the Dockerfile; the verifier runs with no network). Run this BEFORE

@@ -1,19 +1,28 @@
 """Static task-policy checks.
 
-Currently enforces the *offline tests* policy:
+Enforces two build/runtime safety policies:
 
-    tests/test.sh must NOT install dependencies or access the network.
-    All dependencies, tools, and builds belong in the Dockerfile, where the
-    internet is available at build time. The verifier/test container runs with
-    no network (task.toml sets [environment].network_mode = "no-network"), so any
-    live install in test.sh would fail at runtime anyway. This check catches it
-    statically at generation/validation time with a clear message.
+1. *Offline tests* (``tests/test.sh``):
+   ``tests/test.sh`` must NOT install dependencies or access the network.
+   All dependencies, tools, and builds belong in the Dockerfile, where the
+   internet is available at build time. The verifier/test container runs with
+   no network (task.toml sets [environment].network_mode = "no-network"), so any
+   live install in test.sh would fail at runtime anyway. This check catches it
+   statically at generation/validation time with a clear message.
 
-The check is intentionally conservative to avoid false positives on legitimate
-test runners (``bundle exec rspec``, ``go test``, ``cargo test``, ``npx jest``,
-``mvn test`` …): it flags explicit installers and network-fetch commands only,
-and exempts lines that opt into a clearly-offline mode (``--no-index`` /
-``--offline``).
+2. *No ``.git`` solution leak* (``environment/Dockerfile``):
+   Tasks check out the fixed HEAD commit and apply ``bug.patch`` to revert to
+   BASE. If the Dockerfile leaves ``.git`` intact after applying ``bug.patch``,
+   an agent can recover the entire golden fix with ``git diff`` or
+   ``git checkout -- .``. Every Dockerfile that applies ``bug.patch`` must
+   remove ``.git`` afterwards (and if a build/test tool requires a ``.git``
+   directory, re-initialize a fresh single-commit repo from the patched BASE).
+
+The offline-tests check is intentionally conservative to avoid false positives
+on legitimate test runners (``bundle exec rspec``, ``go test``, ``cargo test``,
+``npx jest``, ``mvn test`` …): it flags explicit installers and network-fetch
+commands only, and exempts lines that opt into a clearly-offline mode
+(``--no-index`` / ``--offline``).
 """
 
 from __future__ import annotations
@@ -137,6 +146,111 @@ def format_violations(task_dir: Path, violations: list[TestNetworkViolation]) ->
     return f"{header}\n{body}"
 
 
+@dataclass(frozen=True)
+class DockerfileGitLeakViolation:
+    """A Dockerfile that applies bug.patch without removing .git afterwards."""
+
+    line_number: int
+    reason: str
+
+    def __str__(self) -> str:
+        return f"  line {self.line_number}: {self.reason}"
+
+
+_RUN_LINE_RE = re.compile(r"^\s*RUN\b(.*)$", re.IGNORECASE)
+_BUG_PATCH_APPLY_RE = re.compile(r"\b(?:patch|git\s+apply)\b[^\n]*bug\.patch")
+_RM_GIT_RE = re.compile(
+    r"(?:\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+)*[^\n;|&]*\.git(?:\b|/|\s|$)"
+    r"|\bfind\b[^\n]*-name\s+['\"]?\.git['\"]?[^\n]*(?:-delete|-exec\s+rm\b))"
+)
+
+
+def _iter_dockerfile_instructions(dockerfile_text: str) -> list[tuple[int, str]]:
+    """Return ``(start_line_number, joined_instruction)`` pairs for a Dockerfile."""
+    instructions: list[tuple[int, str]] = []
+    lines = dockerfile_text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        start = i + 1
+        parts = [raw]
+        while parts[-1].rstrip().endswith("\\") and i + 1 < len(lines):
+            parts[-1] = parts[-1].rstrip()[:-1]
+            i += 1
+            next_line = lines[i]
+            if next_line.strip().startswith("#"):
+                continue
+            parts.append(next_line.strip())
+        instructions.append((start, " ".join(parts)))
+        i += 1
+    return instructions
+
+
+def scan_dockerfile_git_leak(dockerfile_text: str) -> list[DockerfileGitLeakViolation]:
+    """Check that any Dockerfile applying ``bug.patch`` deletes ``.git`` afterwards.
+
+    Because tasks clone HEAD (with the fix applied) and revert via ``bug.patch``,
+    retaining ``.git`` exposes the golden solution via ``git diff`` or
+    ``git checkout -- .``. If a build or test tool needs a ``.git`` directory,
+    the Dockerfile must delete ``.git`` first and re-init a clean commit from
+    the patched BASE state.
+    """
+    last_patch_line: int | None = None
+    removed_after_patch = False
+
+    for line_no, instr in _iter_dockerfile_instructions(dockerfile_text):
+        m = _RUN_LINE_RE.match(instr)
+        if not m:
+            continue
+        body = m.group(1)
+        patch_match = _BUG_PATCH_APPLY_RE.search(body)
+        if patch_match:
+            last_patch_line = line_no
+            # Allow `rm -rf .git` in the same RUN layer if it follows bug.patch.
+            removed_after_patch = bool(_RM_GIT_RE.search(body[patch_match.end() :]))
+        elif last_patch_line is not None and _RM_GIT_RE.search(body):
+            removed_after_patch = True
+
+    if last_patch_line is not None and not removed_after_patch:
+        return [
+            DockerfileGitLeakViolation(
+                line_number=last_patch_line,
+                reason=(
+                    "bug.patch is applied without removing .git afterwards "
+                    "(golden HEAD fix remains recoverable via `git diff` / `git checkout -- .`)"
+                ),
+            )
+        ]
+    return []
+
+
+def find_git_history_violations(task_dir: Path) -> list[DockerfileGitLeakViolation]:
+    """Scan a task's ``environment/Dockerfile`` for retained ``.git`` history."""
+    dockerfile = Path(task_dir) / "environment" / "Dockerfile"
+    if not dockerfile.exists():
+        return []
+    text = dockerfile.read_text(encoding="utf-8", errors="ignore")
+    return scan_dockerfile_git_leak(text)
+
+
+def format_git_leak_violations(
+    task_dir: Path, violations: list[DockerfileGitLeakViolation]
+) -> str:
+    """Human-readable multi-line message describing Dockerfile .git leaks."""
+    header = (
+        f"environment/Dockerfile in '{Path(task_dir).name}' keeps .git after applying "
+        "bug.patch. Remove .git (e.g. `RUN rm -rf /app/src/.git`) after patching; if a "
+        "build/test tool requires a .git directory, delete .git first and re-init a "
+        "fresh single-commit repo from the patched BASE state."
+    )
+    body = "\n".join(str(v) for v in violations)
+    return f"{header}\n{body}"
+
+
 def _main(argv: list[str]) -> int:
     """CLI/pre-commit entry: scan task dir(s) or a dataset root; exit 1 on violations."""
     if not argv:
@@ -170,6 +284,10 @@ def _main(argv: list[str]) -> int:
         if violations:
             had_violation = True
             print(format_violations(task_dir, violations), file=sys.stderr)
+        git_violations = find_git_history_violations(task_dir)
+        if git_violations:
+            had_violation = True
+            print(format_git_leak_violations(task_dir, git_violations), file=sys.stderr)
     return 1 if had_violation else 0
 
 

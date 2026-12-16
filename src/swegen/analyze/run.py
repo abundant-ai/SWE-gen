@@ -31,7 +31,7 @@ from swegen.tools.harbor_runner import (
     parse_harbor_outcome,
     run_harbor_agent,
 )
-from swegen.tools.policy import find_test_network_violations
+from swegen.tools.policy import find_git_history_violations, find_test_network_violations
 
 
 def _setup_claude_auth_preference(console: Console) -> None:
@@ -310,6 +310,10 @@ def _run_quality_check(
                     parts = [p.strip() for p in clean_line.split("│")]
                     if len(parts) >= 2 and any(k in parts[1].lower() for k in ["fail"]):
                         issues.append(parts[0])
+
+    # Dockerfile .git-leak policy: .git must be removed after bug.patch.
+    for v in find_git_history_violations(task_path):
+        issues.append(f"git-leak: Dockerfile line {v.line_number}: {v.reason}")
 
     # Offline-tests policy: tests/test.sh must not install deps or access the network.
     # Respect the same opt-out as create/validate/farm (--allow-test-network).

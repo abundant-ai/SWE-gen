@@ -14,7 +14,12 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from rich.table import Table
 
 from .harbor_runner import parse_harbor_outcome, run_harbor_agent
-from .policy import find_test_network_violations, format_violations
+from .policy import (
+    find_git_history_violations,
+    find_test_network_violations,
+    format_git_leak_violations,
+    format_violations,
+)
 
 DOCKER_CLEANUP_CMD = "docker system prune -af"
 
@@ -100,6 +105,13 @@ def _run_single_mode(args: ValidateArgs, dataset_path: Path, task_id: str, task_
     """Validate a single task with traditional output."""
     jobs_dir = args.jobs_dir.resolve()
     jobs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Dockerfile .git-leak gate (fail fast before spinning up Docker).
+    git_violations = find_git_history_violations(task_dir)
+    if git_violations:
+        print("\n[validate] FAILED: Dockerfile .git history leak")
+        print(format_git_leak_violations(task_dir, git_violations))
+        sys.exit(1)
 
     # Offline-tests policy gate (fail fast before spinning up Docker).
     if args.enforce_offline_tests:
@@ -267,6 +279,21 @@ async def _validate_batch(
     async def validate_one(task_dir: Path) -> ValidationResult:
         async with semaphore:
             try:
+                # Dockerfile .git-leak gate (static, no Docker needed).
+                git_violations = find_git_history_violations(task_dir)
+                if git_violations:
+                    result = ValidationResult(
+                        task_id=task_dir.name,
+                        nop_reward=None,
+                        oracle_reward=None,
+                        nop_exit_code=-1,
+                        oracle_exit_code=-1,
+                        passed=False,
+                        error="git-leak policy: Dockerfile retains .git after bug.patch",
+                    )
+                    await write_result(result)
+                    return result
+
                 # Offline-tests policy gate (static, no Docker needed).
                 if enforce_offline_tests:
                     violations = find_test_network_violations(task_dir)

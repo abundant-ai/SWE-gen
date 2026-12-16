@@ -54,6 +54,23 @@ class ClaudeCodeResult:
     cc_output: str | None = None
 
 
+GIT_HISTORY_CONSTRAINT = """
+## HARD CONSTRAINT: Never keep `.git` from HEAD after `bug.patch`
+
+The Dockerfile clones HEAD (with the fix applied) and reverts via `bug.patch`.
+Never remove `RUN rm -rf /app/src/.git` — keeping `.git` leaks the golden fix
+via `git diff` / `git checkout -- .`. If a build or test tool requires a `.git`
+directory (e.g. CMake draft detection, Gradle, Ember), wipe `.git` first and
+re-init a clean single-commit repo from the patched BASE state:
+
+```dockerfile
+RUN rm -rf /app/src/.git && \\
+    git init -q && git config user.email "bot@example.com" && git config user.name "bot" && \\
+    git add -A && git commit -q -m "base"
+```
+"""
+
+
 # Appended to the CC prompt when offline-tests enforcement is on. The generated
 # task.toml sets network_mode=no-network, so the verifier container has no network;
 # a static gate also hard-fails any test.sh that installs/fetches at test time.
@@ -907,6 +924,8 @@ async def _run_claude_code_session_async(
             environment=environment,
         )
         logger.info("Using full prompt (generating from skeleton)")
+
+    prompt_text = prompt_text + "\n" + GIT_HISTORY_CONSTRAINT
 
     # Append the offline-tests hard constraint so CC never puts installs/network
     # in test.sh (task.toml also enforces this at runtime via network_mode=no-network).
