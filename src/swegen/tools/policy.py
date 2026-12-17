@@ -27,6 +27,11 @@ from pathlib import Path
 # If present on a line, the line is not considered a violation.
 _OFFLINE_MARKERS = ("--no-index", "--offline")
 
+# Command boundaries for curl/wget/gradle so path segments (e.g. `okhttp3/curl`,
+# `gradle/dependencies.gradle`, `org/gradle/.../dependencies`) are not flagged.
+_CMD_PREFIX = r"""(?:^|[\s'"(`\\])(?:(?:\.\.?/|/(?:[\w.-]+/)*s?bin/))?"""
+_CMD_END = r"""(?=$|[\s'"`)&;<>|])"""
+
 # (compiled regex, human-readable label). Patterns match against a shell line
 # with inline comments stripped. Kept deliberately narrow: the *verb* must be an
 # install/fetch, so test *runners* (go test, cargo test, mvn test, npx <runner>,
@@ -56,9 +61,15 @@ _VIOLATION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bgem\s+install\b"), "gem install"),
     (re.compile(r"\bbundle\s+(?:install|update)\b"), "bundle install/update"),
     (re.compile(r"\bmvn\b.*(?:dependency:|(?<!-)\binstall\b)"), "maven dependency resolution"),
-    (re.compile(r"\bgradle\b.*(?:--refresh-dependencies|\bdependencies\b)"), "gradle dependency resolution"),
-    (re.compile(r"\bcurl\b"), "curl (network fetch)"),
-    (re.compile(r"\bwget\b"), "wget (network fetch)"),
+    (
+        re.compile(
+            rf"{_CMD_PREFIX}gradlew?{_CMD_END}"
+            rf"""[^\n]*(?:--refresh-dependencies|(?<=[\s:'"])dependencies){_CMD_END}"""
+        ),
+        "gradle dependency resolution",
+    ),
+    (re.compile(rf"{_CMD_PREFIX}curl{_CMD_END}"), "curl (network fetch)"),
+    (re.compile(rf"{_CMD_PREFIX}wget{_CMD_END}"), "wget (network fetch)"),
     (re.compile(r"\bgit\s+(?:clone|fetch|pull)\b"), "git clone/fetch/pull"),
 ]
 
