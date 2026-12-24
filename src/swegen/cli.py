@@ -84,7 +84,7 @@ def _root(
 ) -> None:
     if version:
         try:
-            typer.echo(f"swegen {_pkg_version('swe-gen')}")
+            typer.echo(f"swegen {_pkg_version('swegen')}")
         except _PkgNotFound:
             typer.echo("swegen (version unknown)")
         raise typer.Exit()
