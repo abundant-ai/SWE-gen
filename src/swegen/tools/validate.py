@@ -115,17 +115,21 @@ def _run_single_mode(args: ValidateArgs, dataset_path: Path, task_id: str, task_
         task_id, dataset_path, jobs_dir, args.agent, args.timeout_multiplier, args.environment
     )
 
-    # Check results
-    if args.agent == "both":
-        if nop_reward != 0 or oracle_reward != 1:
-            print("\n[validate] FAILED: Harbor validation did not meet expectations")
-            print(f"  NOP: expected reward=0, got reward={nop_reward}")
-            print(f"  ORACLE: expected reward=1, got reward={oracle_reward}")
-            sys.exit(1)
-        else:
-            print("\n[validate] PASSED: Harbor validation met expectations")
+    # Check results for every agent mode, matching batch mode's pass criteria.
+    if _check_passed(args.agent, nop_reward, oracle_reward):
+        print("\n[validate] PASSED: Harbor validation met expectations")
+        if args.agent in ("nop", "both"):
             print(f"  NOP: reward={nop_reward} ✓")
+        if args.agent in ("oracle", "both"):
             print(f"  ORACLE: reward={oracle_reward} ✓")
+        return
+
+    print("\n[validate] FAILED: Harbor validation did not meet expectations")
+    if args.agent in ("nop", "both"):
+        print(f"  NOP: expected reward=0, got reward={nop_reward}")
+    if args.agent in ("oracle", "both"):
+        print(f"  ORACLE: expected reward=1, got reward={oracle_reward}")
+    sys.exit(1)
 
 
 def _run_agents(
